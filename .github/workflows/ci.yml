@@ -1,0 +1,64 @@
+name: Build and run reports
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  reports:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: crm_demo
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      PGHOST: localhost
+      PGUSER: postgres
+      PGPASSWORD: postgres
+      PGDATABASE: crm_demo
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build schema, load data, run every report
+        run: bash run_all.sh
+      - name: Check data integrity
+        run: |
+          psql -X -v ON_ERROR_STOP=1 -tA -c "
+            SET search_path TO crm;
+            DO \$\$
+            BEGIN
+              -- every booked lead has a booking
+              IF EXISTS (SELECT 1 FROM leads l WHERE current_stage = 'booked'
+                         AND NOT EXISTS (SELECT 1 FROM bookings b WHERE b.lead_id = l.lead_id)) THEN
+                RAISE EXCEPTION 'booked lead without a booking';
+              END IF;
+              -- no installment is overpaid
+              IF EXISTS (SELECT 1 FROM installments i
+                         JOIN payments p USING (installment_id)
+                         GROUP BY i.installment_id, i.amount_due_inr
+                         HAVING sum(p.amount_inr) > i.amount_due_inr) THEN
+                RAISE EXCEPTION 'overpaid installment';
+              END IF;
+              -- stage history never goes back in time
+              IF EXISTS (SELECT 1 FROM lead_stage_history h
+                         JOIN lead_stages s USING (stage)
+                         JOIN LATERAL (
+                           SELECT max(h2.changed_at) AS later
+                           FROM lead_stage_history h2 JOIN lead_stages s2 USING (stage)
+                           WHERE h2.lead_id = h.lead_id AND s2.sort_order < s.sort_order
+                         ) x ON true
+                         WHERE s.stage <> 'lost' AND x.later > h.changed_at) THEN
+                RAISE EXCEPTION 'stage history out of order';
+              END IF;
+            END \$\$;"
